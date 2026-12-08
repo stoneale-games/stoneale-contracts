@@ -50,7 +50,9 @@ Smoke-tested on 2026-10-21. A demo player received 50 STONE through `award`, `to
 | Function | Auth | Description |
 |---|---|---|
 | `__constructor(admin, reporter, token, daily_cap)` | n/a | `token` is the STONE SAC address. `daily_cap` is in stroops (7 decimals). |
-| `award(player, achievement: Symbol, amount)` | reporter | Mints STONE. Errors: `InvalidAmount`, `AlreadyClaimed`, `DailyCapExceeded`. |
+| `award(player, achievement: Symbol, amount)` | reporter | Mints STONE. Errors: `InvalidAmount`, `AlreadyClaimed`, `DailyCapExceeded`, `Paused`. |
+| `pause()`, `unpause()` | admin | **Emergency stop** for minting, e.g. if the reporter key leaks. Emits `PauseChanged`. |
+| `is_paused()` | none | Whether minting is currently stopped. |
 | `is_claimed`, `total_earned`, `earned_today`, `config` | none | Read-only views. |
 | `set_reporter`, `set_daily_cap`, `set_admin`, `upgrade` | admin | Admin operations. |
 | `release_token_admin(new_admin)` | admin | Hands STONE's SAC admin role to another address, for migration. |
@@ -106,6 +108,18 @@ stellar contract deploy \
 ```
 
 > Players need a STONE **trustline** before they can receive STONE. The web app adds one through Freighter.
+
+## Incident response
+
+If the reporter (game server) key may be compromised:
+
+```bash
+stellar contract invoke --id <REWARDS> --source stoneale-admin --network testnet -- pause
+# rotate the key (Contract-Deployment/scripts/set-reporter.sh), then
+stellar contract invoke --id <REWARDS> --source stoneale-admin --network testnet -- unpause
+```
+
+Claims blocked while paused are **not** consumed, so players can claim them again after `unpause`.
 
 ## Roadmap
 
