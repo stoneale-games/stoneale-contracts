@@ -221,9 +221,10 @@ fn pause_and_unpause_require_admin() {
 fn pause_emits_event() {
     let s = setup();
     s.rewards.pause();
-    let events = s.env.events().all();
-    assert!(
-        !events.is_empty(),
-        "pause should publish a PauseChanged event"
+    let events = s.env.events().all().filter_by_contract(&s.rewards.address);
+    assert_eq!(
+        events.events().len(),
+        1,
+        "pause should publish exactly one PauseChanged event"
     );
 }
