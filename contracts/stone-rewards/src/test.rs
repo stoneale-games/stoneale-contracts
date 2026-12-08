@@ -4,7 +4,7 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, AuthorizedFunction, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, AuthorizedFunction, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
     IntoVal,
 };
@@ -183,4 +183,48 @@ fn release_token_admin_stops_minting() {
         .rewards
         .try_award(&player, &symbol_short!("a"), &1)
         .is_err());
+}
+
+#[test]
+fn pause_blocks_awards_until_unpaused() {
+    let s = setup();
+    let player = Address::generate(&s.env);
+    assert!(!s.rewards.is_paused());
+
+    s.rewards.pause();
+    assert_eq!(s.env.auths()[0].0, s.admin);
+    assert!(s.rewards.is_paused());
+    assert_eq!(
+        s.rewards.try_award(&player, &symbol_short!("a"), &10),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(s.token.balance(&player), 0);
+    // A blocked claim is not consumed: it can still be paid after unpausing.
+    assert!(!s.rewards.is_claimed(&player, &symbol_short!("a")));
+
+    s.rewards.unpause();
+    assert!(!s.rewards.is_paused());
+    s.rewards.award(&player, &symbol_short!("a"), &10);
+    assert_eq!(s.token.balance(&player), 10);
+}
+
+#[test]
+fn pause_and_unpause_require_admin() {
+    let s = setup();
+    s.env.set_auths(&[]);
+    assert!(s.rewards.try_pause().is_err());
+    assert!(s.rewards.try_unpause().is_err());
+    assert!(!s.rewards.is_paused());
+}
+
+#[test]
+fn pause_emits_event() {
+    let s = setup();
+    s.rewards.pause();
+    let events = s.env.events().all().filter_by_contract(&s.rewards.address);
+    assert_eq!(
+        events.events().len(),
+        1,
+        "pause should publish exactly one PauseChanged event"
+    );
 }

@@ -37,6 +37,7 @@ enum DataKey {
     Claimed(Address, Symbol),
     Earned(Address),
     DayTotal(Address, u64),
+    Paused,
 }
 
 #[contracterror]
@@ -46,6 +47,8 @@ pub enum Error {
     InvalidAmount = 1,
     AlreadyClaimed = 2,
     DailyCapExceeded = 3,
+    /// Minting is stopped by the admin (e.g. the reporter key leaked).
+    Paused = 4,
 }
 
 #[contracttype]
@@ -71,6 +74,12 @@ pub struct Awarded {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigUpdated {
     pub config: Config,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    pub paused: bool,
 }
 
 #[contract]
@@ -111,6 +120,9 @@ impl StoneRewards {
         let config = Self::config(env.clone());
         config.reporter.require_auth();
 
+        if Self::is_paused(env.clone()) {
+            return Err(Error::Paused);
+        }
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -187,6 +199,24 @@ impl StoneRewards {
             token: s.get(&DataKey::Token).unwrap(),
             daily_cap: s.get(&DataKey::DailyCap).unwrap(),
         }
+    }
+
+    /// Emergency stop: `award` fails with `Paused` until `unpause`.
+    /// Use it first if the reporter key may be compromised, then rotate it.
+    pub fn pause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().instance().set(&DataKey::Paused, &true);
+        PauseChanged { paused: true }.publish(&env);
+    }
+
+    pub fn unpause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().instance().remove(&DataKey::Paused);
+        PauseChanged { paused: false }.publish(&env);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().instance().has(&DataKey::Paused)
     }
 
     pub fn set_reporter(env: Env, reporter: Address) {
