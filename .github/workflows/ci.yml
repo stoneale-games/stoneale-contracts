@@ -30,6 +30,9 @@ jobs:
 
       - name: Test
         run: cargo test
+        env:
+          # Bounded property-test runs (stone-rewards/src/proptests.rs).
+          PROPTEST_CASES: 64
 
       - name: Install Stellar CLI
         run: |

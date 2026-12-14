@@ -51,11 +51,13 @@ Smoke-tested on 2026-10-21. A demo player received 50 STONE through `award`, `to
 |---|---|---|
 | `__constructor(admin, reporter, token, daily_cap)` | n/a | `token` is the STONE SAC address. `daily_cap` is in stroops (7 decimals). |
 | `award(player, achievement: Symbol, amount)` | reporter | Mints STONE. Errors: `InvalidAmount`, `AlreadyClaimed`, `DailyCapExceeded`, `Paused`. |
-| `pause()`, `unpause()` | admin | **Emergency stop** for minting, e.g. if the reporter key leaks. Emits `PauseChanged`. |
+| `pause()`, `unpause()` | `Pauser` | **Emergency stop** for minting, e.g. if the reporter key leaks. Emits `PauseChanged`. |
 | `is_paused()` | none | Whether minting is currently stopped. |
 | `is_claimed`, `total_earned`, `earned_today`, `config` | none | Read-only views. |
-| `set_reporter`, `set_daily_cap`, `set_admin`, `upgrade` | admin | Admin operations. |
-| `release_token_admin(new_admin)` | admin | Hands STONE's SAC admin role to another address, for migration. |
+| `set_reporter`, `set_daily_cap` | `ConfigManager` | Rotate the game-server key, change the cap. |
+| `release_token_admin(new_admin)` | `DefaultAdmin` | Hands STONE's SAC admin role to another address, for migration. |
+| `grant_role(role, account)`, `revoke_role(role)`, `role(role)` | `DefaultAdmin` (views: none) | See [Roles and upgrades](#roles-and-upgrades). |
+| `schedule_upgrade(wasm_hash)`, `execute_upgrade()`, `cancel_upgrade(caller)`, `pending_upgrade()` | `Upgrader` (cancel: `Upgrader` or `DefaultAdmin`) | Timelocked upgrade. |
 
 ### `wellness-badges`
 
@@ -65,9 +67,71 @@ Smoke-tested on 2026-10-21. A demo player received 50 STONE through `award`, `to
 | `mint(minter, to, badge_type: u32) -> u32` | approved minter | One badge per type per player. |
 | `burn(owner, token_id)` | owner | Permanently removes the badge. |
 | `badge`, `owner_of`, `badges_of`, `balance`, `has_badge`, `is_minter` | none | Read-only views. |
-| `set_minter`, `set_base_uri`, `set_admin`, `upgrade` | admin | Admin operations. |
+| `set_minter`, `set_base_uri` | `ConfigManager` | Approve minters, change metadata URI. |
+| `admin`, `role(role)` | none | Role holders. |
+| `grant_role(role, account)`, `revoke_role(role)` | `DefaultAdmin` | See [Roles and upgrades](#roles-and-upgrades). |
+| `schedule_upgrade(wasm_hash)`, `execute_upgrade()`, `cancel_upgrade(caller)`, `pending_upgrade()` | `Upgrader` (cancel: `Upgrader` or `DefaultAdmin`) | Timelocked upgrade. |
 
 There is deliberately no `transfer`.
+
+### Roles and upgrades
+
+Privileged functions are split across roles so no single key can both change config and swap the code:
+
+| Role | `stone-rewards` | `wellness-badges` |
+|---|---|---|
+| `DefaultAdmin` | `grant_role`, `revoke_role`, `release_token_admin`, `cancel_upgrade` | `grant_role`, `revoke_role`, `cancel_upgrade` |
+| `ConfigManager` | `set_reporter`, `set_daily_cap` | `set_minter`, `set_base_uri` |
+| `Upgrader` | `schedule_upgrade`, `execute_upgrade`, `cancel_upgrade` | same |
+| `Pauser` | `pause`, `unpause` | n/a |
+
+* Each role has **one holder**. `grant_role` replaces it, and granting `DefaultAdmin` transfers the admin.
+* A role that was never granted, or was revoked, is **held by the `DefaultAdmin`**. A fresh deployment therefore starts with every role on `admin`, and the constructors are unchanged.
+* Upgrades take two steps. `schedule_upgrade(hash)` starts a timelock of `UPGRADE_DELAY_LEDGERS` (17,280 ledgers, about 24 hours). `execute_upgrade()` fails with `UpgradeNotReady` until then. Until it runs, the upgrader or the admin can `cancel_upgrade`. Only one upgrade can be pending at a time. Watch for `UpgradeScheduled` events so a hostile schedule can be cancelled within the window.
+
+```bash
+HASH=$(stellar contract upload --wasm target/wasm32v1-none/release/stone_rewards.wasm \
+  --source stoneale-upgrader --network testnet)
+stellar contract invoke --id $REWARDS --source stoneale-upgrader --network testnet -- \
+  schedule_upgrade --wasm_hash $HASH
+# ~24h later
+stellar contract invoke --id $REWARDS --source stoneale-upgrader --network testnet -- execute_upgrade
+```
+
+#### Using a Stellar multisig account as admin
+
+Any role holder can be a classic Stellar account with several signers. Soroban checks its signatures against the account's **medium threshold**. For example, a 2-of-3 admin:
+
+```bash
+stellar keys generate stoneale-multisig --network testnet --fund
+MULTISIG=$(stellar keys address stoneale-multisig)
+
+# Add three signers, then remove the master key's weight and require 2 of 3.
+for S in $SIGNER_A $SIGNER_B $SIGNER_C; do
+  stellar tx new set-options --source stoneale-multisig --network testnet \
+    --signer $S --signer-weight 1
+done
+stellar tx new set-options --source stoneale-multisig --network testnet \
+  --master-weight 0 --low-threshold 2 --med-threshold 2 --high-threshold 2
+
+# Hand the admin role to it (signed by the current admin).
+stellar contract invoke --id $REWARDS --source stoneale-admin --network testnet -- \
+  grant_role --role DefaultAdmin --account $MULTISIG
+```
+
+To act as the multisig, build the transaction with `--build-only --source $MULTISIG`, have each signer run `stellar tx sign`, then `stellar tx send`. Grant the roles you want to keep apart (`Upgrader`, `ConfigManager`, `Pauser`) **before** you hand over `DefaultAdmin`, or sign those grants with the multisig afterwards. A `Pauser` on a single hot key is reasonable: it can only stop minting, never mint.
+
+#### Migrating the live testnet contracts
+
+The testnet contracts above run the pre-roles WASM, where one admin key controls `upgrade`, `set_admin` and config. To migrate each contract:
+
+1. Build and upload the new WASM: `stellar contract build`, then `stellar contract upload --wasm ... --source stoneale-admin --network testnet`.
+2. Call the **old** `upgrade --wasm_hash <hash>` with the admin key. This is the last upgrade without a timelock. Existing storage is kept: the current admin becomes `DefaultAdmin`, and every other role falls back to it, so nothing changes in behaviour yet.
+3. Check it: `role --role Upgrader` should return the admin address, and `pending_upgrade` should return nothing.
+4. Delegate: `grant_role` for `ConfigManager`, `Upgrader` and `Pauser`, then move `DefaultAdmin` to the multisig as shown above.
+5. Update the `stoneale-games/Contract-Deployment` scripts. Calls to `set_admin` become `grant_role --role DefaultAdmin --account ...`. Calls to `upgrade` become `schedule_upgrade` plus `execute_upgrade`. `set-reporter.sh` must be signed by the `ConfigManager`.
+
+Breaking API changes for scripts and indexers: `set_admin` and `upgrade` are removed. New error codes are `Unauthorized (#5)`, `UpgradeAlreadyScheduled (#6)`, `NoUpgradeScheduled (#7)`, `UpgradeNotReady (#8)` and `InvalidRole (#9)`. New events are `RoleGranted`, `RoleRevoked`, `UpgradeScheduled`, `UpgradeCancelled` and `Upgraded`.
 
 ## Getting started
 
@@ -114,10 +178,12 @@ stellar contract deploy \
 If the reporter (game server) key may be compromised:
 
 ```bash
-stellar contract invoke --id <REWARDS> --source stoneale-admin --network testnet -- pause
-# rotate the key (Contract-Deployment/scripts/set-reporter.sh), then
-stellar contract invoke --id <REWARDS> --source stoneale-admin --network testnet -- unpause
+stellar contract invoke --id <REWARDS> --source stoneale-pauser --network testnet -- pause
+# rotate the key with the ConfigManager (Contract-Deployment/scripts/set-reporter.sh), then
+stellar contract invoke --id <REWARDS> --source stoneale-pauser --network testnet -- unpause
 ```
+
+If an upgrader key may be compromised, check `pending_upgrade`. If anything is scheduled, the admin cancels it within the 24-hour window (`cancel_upgrade --caller <admin>`) and grants `Upgrader` to a new key.
 
 Claims blocked while paused are **not** consumed, so players can claim them again after `unpause`.
 

@@ -11,6 +11,10 @@
 //!   badge type.
 //! * Players can always **burn** their own badges. Because this is
 //!   wellness data, users must be able to remove it from their public profile.
+//!
+//! Privileged functions are split across [`Role`]s, and WASM upgrades are
+//! timelocked: `schedule_upgrade`, then `execute_upgrade` no earlier than
+//! [`UPGRADE_DELAY_LEDGERS`] later, with `cancel_upgrade` in between.
 #![no_std]
 
 use soroban_sdk::{
@@ -22,9 +26,14 @@ const DAY_IN_LEDGERS: u32 = 17_280;
 const BUMP: u32 = 120 * DAY_IN_LEDGERS;
 const THRESHOLD: u32 = BUMP - 7 * DAY_IN_LEDGERS;
 
+/// Minimum ledgers between `schedule_upgrade` and `execute_upgrade`
+/// (about 24 hours at 5 seconds per ledger).
+pub const UPGRADE_DELAY_LEDGERS: u32 = DAY_IN_LEDGERS;
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    /// Holder of `Role::DefaultAdmin`.
     Admin,
     Name,
     Symbol,
@@ -34,6 +43,24 @@ enum DataKey {
     Badge(u32),
     Owned(Address),
     HasType(Address, u32),
+    /// Holder of any other role. Unset means the admin holds it.
+    Role(Role),
+    PendingUpgrade,
+}
+
+/// Privileged roles. Each role has one holder, which can be a Stellar
+/// multisig account. A role that was never granted (or was revoked) is held
+/// by the `DefaultAdmin`, so contracts deployed before roles existed keep
+/// working after an upgrade.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Grants and revokes roles and can cancel a scheduled upgrade.
+    DefaultAdmin,
+    /// Approves minters and changes the metadata base URI.
+    ConfigManager,
+    /// Schedules, executes and cancels upgrades.
+    Upgrader,
 }
 
 #[contracterror]
@@ -44,6 +71,15 @@ pub enum Error {
     AlreadyHasBadge = 2,
     NotFound = 3,
     NotOwner = 4,
+    /// The caller does not hold a role allowed to do this.
+    Unauthorized = 5,
+    /// Cancel the scheduled upgrade before scheduling another.
+    UpgradeAlreadyScheduled = 6,
+    NoUpgradeScheduled = 7,
+    /// The upgrade timelock has not elapsed yet.
+    UpgradeNotReady = 8,
+    /// `DefaultAdmin` can be transferred with `grant_role` but not revoked.
+    InvalidRole = 9,
 }
 
 #[contracttype]
@@ -52,6 +88,14 @@ pub struct Badge {
     pub owner: Address,
     pub badge_type: u32,
     pub minted_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUpgrade {
+    pub wasm_hash: BytesN<32>,
+    /// First ledger sequence at which `execute_upgrade` succeeds.
+    pub ready_at: u32,
 }
 
 #[contractevent]
@@ -80,11 +124,47 @@ pub struct MinterSet {
     pub enabled: bool,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleGranted {
+    #[topic]
+    pub role: Role,
+    pub account: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleRevoked {
+    #[topic]
+    pub role: Role,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeScheduled {
+    pub wasm_hash: BytesN<32>,
+    pub ready_at: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelled {
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    pub wasm_hash: BytesN<32>,
+}
+
 #[contract]
 pub struct WellnessBadges;
 
 #[contractimpl]
 impl WellnessBadges {
+    /// `admin` holds `Role::DefaultAdmin`, and every other role until it is
+    /// granted to someone else.
     pub fn __constructor(env: Env, admin: Address, name: String, symbol: String, base_uri: String) {
         let s = env.storage().instance();
         s.set(&DataKey::Admin, &admin);
@@ -201,12 +281,14 @@ impl WellnessBadges {
         env.storage().instance().get(&DataKey::BaseUri).unwrap()
     }
 
+    /// Holder of `Role::DefaultAdmin`.
     pub fn admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
     }
 
+    /// Requires `ConfigManager`.
     pub fn set_minter(env: Env, minter: Address, enabled: bool) {
-        Self::admin(env.clone()).require_auth();
+        require_role(&env, Role::ConfigManager);
         if enabled {
             set_persistent(&env, &DataKey::Minter(minter.clone()), &true);
         } else {
@@ -217,21 +299,123 @@ impl WellnessBadges {
         MinterSet { minter, enabled }.publish(&env);
     }
 
+    /// Requires `ConfigManager`.
     pub fn set_base_uri(env: Env, base_uri: String) {
-        Self::admin(env.clone()).require_auth();
+        require_role(&env, Role::ConfigManager);
         env.storage().instance().set(&DataKey::BaseUri, &base_uri);
     }
 
-    pub fn set_admin(env: Env, admin: Address) {
-        Self::admin(env.clone()).require_auth();
-        env.storage().instance().set(&DataKey::Admin, &admin);
+    // ---------------------------------------------------------------- roles
+
+    /// Current holder of `role`.
+    pub fn role(env: Env, role: Role) -> Address {
+        role_holder(&env, role)
     }
 
-    pub fn upgrade(env: Env, wasm_hash: BytesN<32>) {
-        Self::admin(env.clone()).require_auth();
-        env.deployer()
-            .update_current_contract(ContractExecutable::Wasm(wasm_hash));
+    /// Give `role` to `account`, replacing its current holder. Granting
+    /// `DefaultAdmin` transfers the admin role. Requires `DefaultAdmin`.
+    pub fn grant_role(env: Env, role: Role, account: Address) {
+        require_role(&env, Role::DefaultAdmin);
+        let key = match role {
+            Role::DefaultAdmin => DataKey::Admin,
+            other => DataKey::Role(other),
+        };
+        env.storage().instance().set(&key, &account);
+        RoleGranted { role, account }.publish(&env);
     }
+
+    /// Hand `role` back to the `DefaultAdmin`. Requires `DefaultAdmin`.
+    pub fn revoke_role(env: Env, role: Role) -> Result<(), Error> {
+        require_role(&env, Role::DefaultAdmin);
+        if role == Role::DefaultAdmin {
+            return Err(Error::InvalidRole);
+        }
+        env.storage().instance().remove(&DataKey::Role(role));
+        RoleRevoked { role }.publish(&env);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- upgrade
+
+    /// Step 1 of an upgrade: record `wasm_hash` and start the timelock.
+    /// Returns the ledger from which `execute_upgrade` succeeds.
+    /// Requires `Upgrader`.
+    pub fn schedule_upgrade(env: Env, wasm_hash: BytesN<32>) -> Result<u32, Error> {
+        require_role(&env, Role::Upgrader);
+        let s = env.storage().instance();
+        if s.has(&DataKey::PendingUpgrade) {
+            return Err(Error::UpgradeAlreadyScheduled);
+        }
+        let ready_at = env
+            .ledger()
+            .sequence()
+            .saturating_add(UPGRADE_DELAY_LEDGERS);
+        let pending = PendingUpgrade {
+            wasm_hash: wasm_hash.clone(),
+            ready_at,
+        };
+        s.set(&DataKey::PendingUpgrade, &pending);
+        s.extend_ttl(THRESHOLD, BUMP);
+        UpgradeScheduled {
+            wasm_hash,
+            ready_at,
+        }
+        .publish(&env);
+        Ok(ready_at)
+    }
+
+    /// Step 2: swap in the scheduled WASM once the timelock has elapsed.
+    /// Requires `Upgrader`.
+    pub fn execute_upgrade(env: Env) -> Result<(), Error> {
+        require_role(&env, Role::Upgrader);
+        let pending = Self::pending_upgrade(env.clone()).ok_or(Error::NoUpgradeScheduled)?;
+        if env.ledger().sequence() < pending.ready_at {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Upgraded {
+            wasm_hash: pending.wasm_hash.clone(),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(pending.wasm_hash));
+        Ok(())
+    }
+
+    /// Drop the scheduled upgrade. `caller` must hold `Upgrader` or
+    /// `DefaultAdmin`, so the admin can veto an upgrader's schedule.
+    pub fn cancel_upgrade(env: Env, caller: Address) -> Result<(), Error> {
+        caller.require_auth();
+        if caller != role_holder(&env, Role::Upgrader)
+            && caller != role_holder(&env, Role::DefaultAdmin)
+        {
+            return Err(Error::Unauthorized);
+        }
+        let pending = Self::pending_upgrade(env.clone()).ok_or(Error::NoUpgradeScheduled)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        UpgradeCancelled {
+            wasm_hash: pending.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    }
+}
+
+fn role_holder(env: &Env, role: Role) -> Address {
+    let s = env.storage().instance();
+    let admin = || -> Address { s.get(&DataKey::Admin).unwrap() };
+    match role {
+        Role::DefaultAdmin => admin(),
+        other => s.get(&DataKey::Role(other)).unwrap_or_else(admin),
+    }
+}
+
+fn require_role(env: &Env, role: Role) {
+    role_holder(env, role).require_auth();
 }
 
 fn set_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
@@ -244,5 +428,7 @@ fn set_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     p.extend_ttl(key, THRESHOLD, BUMP);
 }
 
+#[cfg(test)]
+mod access_test;
 #[cfg(test)]
 mod test;

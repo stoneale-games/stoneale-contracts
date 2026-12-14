@@ -14,6 +14,10 @@
 //! * a one-time claim per `(player, achievement)` pair, and
 //! * a per-player **daily cap** so a compromised reporter key cannot drain
 //!   unlimited supply in a single day.
+//!
+//! Privileged functions are split across [`Role`]s, and WASM upgrades are
+//! timelocked: `schedule_upgrade`, then `execute_upgrade` no earlier than
+//! [`UPGRADE_DELAY_LEDGERS`] later, with `cancel_upgrade` in between.
 #![no_std]
 
 use soroban_sdk::{
@@ -27,9 +31,14 @@ const PERSISTENT_BUMP: u32 = 90 * DAY_IN_LEDGERS;
 const PERSISTENT_THRESHOLD: u32 = PERSISTENT_BUMP - DAY_IN_LEDGERS;
 const TEMPORARY_TTL: u32 = 2 * DAY_IN_LEDGERS;
 
+/// Minimum ledgers between `schedule_upgrade` and `execute_upgrade`
+/// (about 24 hours at 5 seconds per ledger).
+pub const UPGRADE_DELAY_LEDGERS: u32 = DAY_IN_LEDGERS;
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    /// Holder of `Role::DefaultAdmin`.
     Admin,
     Reporter,
     Token,
@@ -38,6 +47,27 @@ enum DataKey {
     Earned(Address),
     DayTotal(Address, u64),
     Paused,
+    /// Holder of any other role. Unset means the admin holds it.
+    Role(Role),
+    PendingUpgrade,
+}
+
+/// Privileged roles. Each role has one holder, which can be a Stellar
+/// multisig account. A role that was never granted (or was revoked) is held
+/// by the `DefaultAdmin`, so contracts deployed before roles existed keep
+/// working after an upgrade.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Grants and revokes roles, hands over the STONE SAC admin and can
+    /// cancel a scheduled upgrade.
+    DefaultAdmin,
+    /// Rotates the reporter and changes the daily cap.
+    ConfigManager,
+    /// Schedules, executes and cancels upgrades.
+    Upgrader,
+    /// Pauses and unpauses `award`.
+    Pauser,
 }
 
 #[contracterror]
@@ -47,8 +77,17 @@ pub enum Error {
     InvalidAmount = 1,
     AlreadyClaimed = 2,
     DailyCapExceeded = 3,
-    /// Minting is stopped by the admin (e.g. the reporter key leaked).
+    /// Minting is stopped by the pauser (e.g. the reporter key leaked).
     Paused = 4,
+    /// The caller does not hold a role allowed to do this.
+    Unauthorized = 5,
+    /// Cancel the scheduled upgrade before scheduling another.
+    UpgradeAlreadyScheduled = 6,
+    NoUpgradeScheduled = 7,
+    /// The upgrade timelock has not elapsed yet.
+    UpgradeNotReady = 8,
+    /// `DefaultAdmin` can be transferred with `grant_role` but not revoked.
+    InvalidRole = 9,
 }
 
 #[contracttype]
@@ -58,6 +97,14 @@ pub struct Config {
     pub reporter: Address,
     pub token: Address,
     pub daily_cap: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUpgrade {
+    pub wasm_hash: BytesN<32>,
+    /// First ledger sequence at which `execute_upgrade` succeeds.
+    pub ready_at: u32,
 }
 
 #[contractevent]
@@ -82,12 +129,47 @@ pub struct PauseChanged {
     pub paused: bool,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleGranted {
+    #[topic]
+    pub role: Role,
+    pub account: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleRevoked {
+    #[topic]
+    pub role: Role,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeScheduled {
+    pub wasm_hash: BytesN<32>,
+    pub ready_at: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelled {
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    pub wasm_hash: BytesN<32>,
+}
+
 #[contract]
 pub struct StoneRewards;
 
 #[contractimpl]
 impl StoneRewards {
-    /// * `admin` - can rotate the reporter, change the cap and upgrade.
+    /// * `admin` - holds `Role::DefaultAdmin`, and every other role until it
+    ///   is granted to someone else.
     /// * `reporter` - game server key that signs every `award`.
     /// * `token` - address of the STONE Stellar Asset Contract. This
     ///   contract must be made the SAC admin before `award` can mint.
@@ -201,16 +283,53 @@ impl StoneRewards {
         }
     }
 
+    // ---------------------------------------------------------------- roles
+
+    /// Current holder of `role`.
+    pub fn role(env: Env, role: Role) -> Address {
+        role_holder(&env, role)
+    }
+
+    /// Give `role` to `account`, replacing its current holder. Granting
+    /// `DefaultAdmin` transfers the admin role. Requires `DefaultAdmin`.
+    pub fn grant_role(env: Env, role: Role, account: Address) {
+        Self::require_role(&env, Role::DefaultAdmin);
+        let key = match role {
+            Role::DefaultAdmin => DataKey::Admin,
+            other => DataKey::Role(other),
+        };
+        env.storage().instance().set(&key, &account);
+        RoleGranted { role, account }.publish(&env);
+        if role == Role::DefaultAdmin {
+            Self::emit_config(&env);
+        }
+    }
+
+    /// Hand `role` back to the `DefaultAdmin`. Requires `DefaultAdmin`.
+    pub fn revoke_role(env: Env, role: Role) -> Result<(), Error> {
+        Self::require_role(&env, Role::DefaultAdmin);
+        if role == Role::DefaultAdmin {
+            return Err(Error::InvalidRole);
+        }
+        env.storage().instance().remove(&DataKey::Role(role));
+        RoleRevoked { role }.publish(&env);
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- pause
+
     /// Emergency stop: `award` fails with `Paused` until `unpause`.
     /// Use it first if the reporter key may be compromised, then rotate it.
+    /// Requires `Pauser`.
     pub fn pause(env: Env) {
-        Self::require_admin(&env);
+        Self::require_role(&env, Role::Pauser);
         env.storage().instance().set(&DataKey::Paused, &true);
         PauseChanged { paused: true }.publish(&env);
     }
 
+    /// Requires `Pauser`.
     pub fn unpause(env: Env) {
-        Self::require_admin(&env);
+        Self::require_role(&env, Role::Pauser);
         env.storage().instance().remove(&DataKey::Paused);
         PauseChanged { paused: false }.publish(&env);
     }
@@ -219,14 +338,18 @@ impl StoneRewards {
         env.storage().instance().has(&DataKey::Paused)
     }
 
+    // --------------------------------------------------------------- config
+
+    /// Requires `ConfigManager`.
     pub fn set_reporter(env: Env, reporter: Address) {
-        Self::require_admin(&env);
+        Self::require_role(&env, Role::ConfigManager);
         env.storage().instance().set(&DataKey::Reporter, &reporter);
         Self::emit_config(&env);
     }
 
+    /// Requires `ConfigManager`.
     pub fn set_daily_cap(env: Env, daily_cap: i128) -> Result<(), Error> {
-        Self::require_admin(&env);
+        Self::require_role(&env, Role::ConfigManager);
         if daily_cap <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -235,31 +358,88 @@ impl StoneRewards {
         Ok(())
     }
 
-    pub fn set_admin(env: Env, admin: Address) {
-        Self::require_admin(&env);
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        Self::emit_config(&env);
-    }
-
     /// Hand STONE's SAC admin role to `new_admin` (e.g. when migrating to a
     /// new rewards contract). After this call `award` can no longer mint.
+    /// Requires `DefaultAdmin`.
     pub fn release_token_admin(env: Env, new_admin: Address) {
-        Self::require_admin(&env);
+        Self::require_role(&env, Role::DefaultAdmin);
         let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         token::StellarAssetClient::new(&env, &token).set_admin(&new_admin);
     }
 
-    pub fn upgrade(env: Env, wasm_hash: BytesN<32>) {
-        Self::require_admin(&env);
+    // -------------------------------------------------------------- upgrade
+
+    /// Step 1 of an upgrade: record `wasm_hash` and start the timelock.
+    /// Returns the ledger from which `execute_upgrade` succeeds.
+    /// Requires `Upgrader`.
+    pub fn schedule_upgrade(env: Env, wasm_hash: BytesN<32>) -> Result<u32, Error> {
+        Self::require_role(&env, Role::Upgrader);
+        let s = env.storage().instance();
+        if s.has(&DataKey::PendingUpgrade) {
+            return Err(Error::UpgradeAlreadyScheduled);
+        }
+        let ready_at = env
+            .ledger()
+            .sequence()
+            .saturating_add(UPGRADE_DELAY_LEDGERS);
+        let pending = PendingUpgrade {
+            wasm_hash: wasm_hash.clone(),
+            ready_at,
+        };
+        s.set(&DataKey::PendingUpgrade, &pending);
+        s.extend_ttl(PERSISTENT_THRESHOLD, PERSISTENT_BUMP);
+        UpgradeScheduled {
+            wasm_hash,
+            ready_at,
+        }
+        .publish(&env);
+        Ok(ready_at)
+    }
+
+    /// Step 2: swap in the scheduled WASM once the timelock has elapsed.
+    /// Requires `Upgrader`.
+    pub fn execute_upgrade(env: Env) -> Result<(), Error> {
+        Self::require_role(&env, Role::Upgrader);
+        let pending = Self::pending_upgrade(env.clone()).ok_or(Error::NoUpgradeScheduled)?;
+        if env.ledger().sequence() < pending.ready_at {
+            return Err(Error::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Upgraded {
+            wasm_hash: pending.wasm_hash.clone(),
+        }
+        .publish(&env);
         env.deployer()
-            .update_current_contract(ContractExecutable::Wasm(wasm_hash));
+            .update_current_contract(ContractExecutable::Wasm(pending.wasm_hash));
+        Ok(())
+    }
+
+    /// Drop the scheduled upgrade. `caller` must hold `Upgrader` or
+    /// `DefaultAdmin`, so the admin can veto an upgrader's schedule.
+    pub fn cancel_upgrade(env: Env, caller: Address) -> Result<(), Error> {
+        caller.require_auth();
+        if caller != role_holder(&env, Role::Upgrader)
+            && caller != role_holder(&env, Role::DefaultAdmin)
+        {
+            return Err(Error::Unauthorized);
+        }
+        let pending = Self::pending_upgrade(env.clone()).ok_or(Error::NoUpgradeScheduled)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        UpgradeCancelled {
+            wasm_hash: pending.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 }
 
 impl StoneRewards {
-    fn require_admin(env: &Env) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth();
+    fn require_role(env: &Env, role: Role) {
+        role_holder(env, role).require_auth();
     }
 
     fn emit_config(env: &Env) {
@@ -270,11 +450,24 @@ impl StoneRewards {
     }
 }
 
+fn role_holder(env: &Env, role: Role) -> Address {
+    let s = env.storage().instance();
+    let admin = || -> Address { s.get(&DataKey::Admin).unwrap() };
+    match role {
+        Role::DefaultAdmin => admin(),
+        other => s.get(&DataKey::Role(other)).unwrap_or_else(admin),
+    }
+}
+
 fn bump(env: &Env, key: &DataKey) {
     env.storage()
         .persistent()
         .extend_ttl(key, PERSISTENT_THRESHOLD, PERSISTENT_BUMP);
 }
 
+#[cfg(test)]
+mod access_test;
+#[cfg(test)]
+mod proptests;
 #[cfg(test)]
 mod test;
